@@ -6,21 +6,27 @@ nyzul - Nyzul Isle Investigation helper for CatsEyeXI (Ashita v4, running under 
   Beacon:   a beam of light on the enemy leader and the specified enemies (beams.lua).
   Gears:    where each archaic gear notices you, laid on the floor round it (sight.lua).
   Sharing:  what your other characters on this PC see shows on this map too (link.lua, game windows only).
+  Tags:     an I.D. tag from Rytaal and the Nyzul orders from Sorrowful Sage as you pass them (tags.lua, from autotag).
   Callouts: objective, lamp type and the specified enemy to party chat. Each can be switched off in the menu.
-  /nyzul            open or close the menu
+  /nyzul            open or close the menu (a right click on the map or the list opens it too)
   /nyzul box        show or hide the box
   /nyzul map        show or hide the map
   /nyzul clear      clear the colors of the rooms you visited
   /nyzul call       party callouts on or off (starts off)
   /nyzul check      check enemies in range by itself, to find the specified enemy, on or off (starts on)
+  /nyzul tags       get the I.D. tag and Nyzul orders by itself, on or off (starts on)
+  /nyzul reset      try Rytaal and Sorrowful Sage again after they were given up on
+  /nyzul unstick    close an NPC menu you are stuck in
   /nyzul debug      debug output (chat and debug.log) on or off
-It reads the game. It sends two things, each with its own switch: the party chat callouts, and the automatic /check
-(off until you turn them on; the /check is on, but only runs on a "specified enemy" floor).
-The time left and the !skipfloor lockout are instancetimer's job (/itimer), so they are not shown here.
+It reads the game. It sends three things, each with its own switch: the party chat callouts (off until you turn them on),
+the automatic /check (on, only on a "specified enemy" floor), and the talks to Rytaal and Sorrowful Sage (on, only when
+one is needed).
+The time left on the map is the instancetimer addon's own count (/itimer). Without that addon it is counted from the start
+of the run, marked with a ~, and doesn't know about time taken off.
 ]]
 addon.name    = 'nyzul';
 addon.author  = 'Claude';
-addon.version = '0.7.1';
+addon.version = '0.9.2';
 addon.desc    = 'Nyzul Isle Investigation: objective, map, finder, tokens and party callouts.';
 addon.link    = 'https://github.com/Benthere407/nyzul';
 
@@ -32,6 +38,7 @@ local vc       = require('vcmenu');
 local beams    = require('beams');
 local sight    = require('sight');
 local link     = require('link');
+local tags     = require('tags');
 local PLANS    = require('floors');
 local LAYOUTS  = require('layouts');
 local C        = vc.colors;
@@ -55,12 +62,16 @@ local defaults = T{
     gear_warn   = 20,
     gear_sight  = true,    -- where an archaic gear notices you, on the floor round it
     map         = true,
+    combine     = true,    -- the box's lines under the map, in one window
+    map_time    = true,
     map_locked  = false,
     map_size    = 360,
     map_scale   = 1.0,
     map_zoom    = 1.0,     -- 1 is the whole floor
     map_reach   = true,    -- only the rooms that can be reached
-    map_alpha   = 0.85,
+    map_alpha   = 0.85,    -- the rooms
+    map_bg      = 0.85,    -- the background of the map window, 0 is see-through
+    box_bg      = 0.88,
     map_follow  = false,
     map_radius  = 90,
     map_mobs    = true,
@@ -72,7 +83,12 @@ local defaults = T{
     map_y       = 200,
     beam        = true,
     beam_lamps  = true,
+    beam_style  = 'simple',
     beam_color  = '#A45CFF',
+    beam_accent = '#FFFFFF',
+    beam_size   = 1.0,
+    beam_bright = 1.0,
+    beam_preview = true,   -- the beacon on yourself while its page is open
     beam_height = 1.6,
     check_auto  = true,    -- /check the regular enemies in range by itself on a "specified enemy" floor
     check_range = 40,
@@ -82,6 +98,12 @@ local defaults = T{
     call_lamps  = true,
     call_target = true,
     call_clear  = false,
+    tag_auto    = true,    -- talk to Rytaal and Sorrowful Sage when passing them
+    tag_rytaal  = true,
+    tag_sage    = true,
+    tag_range   = 5,
+    tag_own     = T{},     -- menu choices this character made by hand
+    ran_assault = false,   -- was in an assault with these orders, so the report to Rytaal is due
     lamp_menus  = T{},     -- what a lamp's menu looked like -> its type (learned as you play)
     history     = T{},
     run         = T{},
@@ -159,6 +181,8 @@ local run     = nil;   -- { at, first, floor, cleared = { floors }, skipped, cut
 local fl      = {};    -- this floor: objective, gears, lamp, done, checked, target, touched, called
 local doors   = {};    -- index -> { x, y, shut, mine } for the doors seen on this floor (mine: by this character)
 local map_open = false;
+local stop_test;
+local test    = nil;   -- { x, y, sample }: a made-up floor is shown outside Nyzul (the Test page), with you standing there
 local gone    = {};    -- dead or left since the last message to your other characters
 local seen    = {};    -- index -> { idx, role, name, x, y, dist, live }
 local scan_at = 0;
@@ -188,6 +212,7 @@ local function party_size()
 end
 
 local function save_run()
+    if (test ~= nil) then return; end                -- (a made-up run is not yours)
     cfg.run = T{};
     if (run ~= nil) then
         cfg.run = T{ at = run.at, first = run.first, floor = run.floor, cleared = table.concat(run.cleared, ','),
@@ -688,7 +713,9 @@ end
 local function u16(d, o) return d:byte(o + 1) + d:byte(o + 2) * 256; end
 
 ashita.events.register('packet_in', 'nyzul_in', function (e)
+    vc.safe(tags.packet_in, e);
     if (e.id == 0x00A) then
+        stop_test();
         in_zone = false;
         new_floor();
         calls = {};
@@ -708,6 +735,7 @@ end);
 
 -- Lamps you touch, numbered in the order you touched them (for a floor where the order matters).
 ashita.events.register('packet_out', 'nyzul_out', function (e)
+    vc.safe(tags.packet_out, e);
     if (e.id ~= 0x01A or not in_zone or fl.objective ~= 'lamps' or #e.data < 0x0C) then return; end
     local idx = u16(e.data, 0x08);
     if (u16(e.data, 0x0A) ~= 0 or ROLE[idx] ~= 'lamp') then return; end
@@ -877,7 +905,50 @@ local function grip(g, value, on_drag, on_done)
         vc.u32(g.hot and { 1, 1, 1, 0.8 } or { 0.85, 0.85, 0.85, 0.35 }));
 end
 
-local win = vc.new_state('box');
+-- The time left. instancetimer keeps when it runs out in a small file (zone, then os.time()), so that is asked once a
+-- second. Without it: half an hour from the start of the run.
+local RUN_TIME = 30 * 60;
+local clock = { at = 0, ends = nil, rough = false };
+local function read_clock(now)
+    if (now < clock.at) then return; end
+    clock.at, clock.ends, clock.rough = now + 1, nil, false;
+    if (not cfg.map_time) then return; end
+    local name = mm():GetParty():GetMemberName(0) or '';
+    local f = io.open(('%s\\..\\instancetimer\\itimer_%s.txt'):format(addon.path:gsub('[\\/]+$', ''), name), 'r');
+    if (f ~= nil) then
+        local zone, ends = (f:read('*a') or ''):match('(%d+)%s+(%d+)');
+        f:close();
+        if (tonumber(zone) == ZONE) then clock.ends = tonumber(ends); end
+    end
+    if (clock.ends == nil and run ~= nil and run.first > 0) then clock.ends, clock.rough = run.at + RUN_TIME, true; end
+end
+local function time_left()                           -- text and its color, or nil
+    local left = clock.ends ~= nil and clock.ends - os.time() or -1;
+    if (left < 0) then return nil; end
+    return ('%s%d:%02d'):format(clock.rough and '~' or '', math.floor(left / 60), left % 60),
+        left <= 5 * 60 and C.bad or left <= 10 * 60 and C.gold or C.text;
+end
+
+local win = vc.new_state('map');
+local function push_back(a)                          -- the background, and an outline that fades with it
+    imgui.PushStyleColor(ImGuiCol_WindowBg, vc.alpha(C.bg, a));
+    imgui.PushStyleColor(ImGuiCol_Border, vc.alpha(C.line, (C.line[4] or 1) * math.min(1, a * 2)));
+end
+
+-- A right click on the map or the list opens the menu. A right drag doesn't: that turns the camera when the window is
+-- locked. (A locked window isn't told about the mouse, so where it is counts.)
+local function menu_click(g, locked)
+    local mx, my = mouse();
+    if (imgui.IsMouseClicked(1)) then
+        local wx, wy = vc.xy(imgui.GetWindowPos());
+        local ww, wh = vc.xy(imgui.GetWindowSize());
+        local over = mx >= wx and mx < wx + ww and my >= wy and my < wy + wh and (locked or imgui.IsWindowHovered());
+        g.right = over and { mx, my } or nil;
+    elseif (g.right ~= nil and imgui.IsMouseReleased(1)) then
+        if (math.abs(mx - g.right[1]) < 5 and math.abs(my - g.right[2]) < 5) then win.open[1] = true; end
+        g.right = nil;
+    end
+end
 local box = { at = 0, rows = {}, total = 0, marks = {}, more = 0 };
 
 local function box_hint()
@@ -923,16 +994,16 @@ local function draw_rows(sc)                          -- number, arrow, name, di
 end
 
 local function draw_box()
-    local preview = win.open[1] and win.page == 'box' and not in_zone;
-    if (not cfg.box or not (in_zone or preview)) then return; end
+    local preview = win.open[1] and win.page == 'box' and not in_zone and test == nil;
+    if (not cfg.box or not (in_zone or test ~= nil or preview)) then return; end
+    if (not preview and cfg.combine and map_open) then return; end   -- (its lines are under the map)
     local sc = tonumber(cfg.box_scale) or 1;
     local flags = bit.bor(ImGuiWindowFlags_NoTitleBar, ImGuiWindowFlags_NoResize, ImGuiWindowFlags_AlwaysAutoResize,
         ImGuiWindowFlags_NoScrollbar, ImGuiWindowFlags_NoCollapse, ImGuiWindowFlags_NoFocusOnAppearing,
         ImGuiWindowFlags_NoNav, ImGuiWindowFlags_NoSavedSettings,
         cfg.box_locked and bit.bor(ImGuiWindowFlags_NoMove, ImGuiWindowFlags_NoInputs) or grips.box.hot and ImGuiWindowFlags_NoMove or 0);
     imgui.SetNextWindowPos({ cfg.box_x, cfg.box_y }, ImGuiCond_Once);
-    imgui.PushStyleColor(ImGuiCol_WindowBg, vc.alpha(C.bg, 0.88));
-    imgui.PushStyleColor(ImGuiCol_Border, C.line);
+    push_back(cfg.box_bg);
     imgui.PushStyleVar(ImGuiStyleVar_WindowRounding, 6 * sc);
     imgui.PushStyleVar(ImGuiStyleVar_WindowPadding, { 10 * sc, 7 * sc });
     if (imgui.Begin('Nyzul###nyzul_box', { true }, flags)) then
@@ -948,6 +1019,8 @@ local function draw_box()
             end
             if (head) then
                 imgui.TextColored(C.teal, floor > 0 and ('NYZUL  FLOOR %d'):format(floor) or 'NYZUL');
+                local left, col = time_left();
+                if (left ~= nil and not preview) then imgui.SameLine(0, 14 * sc); imgui.TextColored(col, left); end
                 scale_row(true);
             end
             if (preview) then
@@ -965,6 +1038,7 @@ local function draw_box()
                 end
                 if (not head) then scale_row(floor > 0); end
             end
+            menu_click(grips.box, cfg.box_locked);
             if (not cfg.box_locked) then             -- (the box fits its text, so dragging the triangle sizes the text)
                 grip(grips.box, sc, function (d, dx, dy)
                     cfg.box_scale = clamp(d.from * math.max((d.w + dx) / d.w, (d.h + dy) / d.h), 0.6, 2);
@@ -986,6 +1060,11 @@ end
 
 -------------------------------------------------------------------------------- the map
 -- floors.lua holds the plan of every block of rooms in the zone. The one you stand in is drawn, north up.
+local function my_spot()
+    if (test ~= nil) then return test.x, test.y; end
+    local ent, me = mm():GetEntity(), me_index();
+    return ent:GetLocalPositionX(me), ent:GetLocalPositionY(me);
+end
 local flip, votes = 1, { 0, 0 };                     -- (should the plans turn out upside down against the game's y, it turns them)
 
 local function plan_at(x, y)
@@ -1037,8 +1116,9 @@ end
 -- shut door in it. The doors change as the game shows them, so this is worked out again on each tick.
 local reach = {};                                    -- { plan, rooms = { [n] = true }, shut = { doors to draw }, bounds }
 local function find_reach()
-    local ent, me = mm():GetEntity(), me_index();
-    local x, y = ent:GetLocalPositionX(me), ent:GetLocalPositionY(me) * flip;
+    local ent = mm():GetEntity();
+    local x, y = my_spot();
+    y = y * flip;
     local plan = plan_at(x, y);
     if (plan == nil) then reach = {}; return; end
     local number = {};
@@ -1128,8 +1208,8 @@ local ROOM, SHUT = { 0.27, 0.40, 0.60, 1 }, { 0.90, 0.30, 0.30, 1 };
 local FRIEND = { 0.36, 0.78, 1.00, 1 };
 
 local function draw_plan(size)
-    local ent, me = mm():GetEntity(), me_index();
-    local px, py = ent:GetLocalPositionX(me), ent:GetLocalPositionY(me);
+    local ent = mm():GetEntity();
+    local px, py = my_spot();
     local plan = plan_at(px, py * flip);
     if (plan == nil) then
         imgui.TextColored(C.dim, 'No plan for where you are standing.');
@@ -1260,15 +1340,14 @@ local function draw_plan(size)
 end
 
 local function draw_map()
-    if (not in_zone or not map_open) then return; end
+    if (not (in_zone or test ~= nil) or not map_open) then return; end
     local flags = bit.bor(ImGuiWindowFlags_NoTitleBar, ImGuiWindowFlags_NoResize, ImGuiWindowFlags_AlwaysAutoResize,
         ImGuiWindowFlags_NoScrollbar, ImGuiWindowFlags_NoCollapse, ImGuiWindowFlags_NoFocusOnAppearing,
         ImGuiWindowFlags_NoNav, ImGuiWindowFlags_NoSavedSettings,
         ImGuiWindowFlags_NoScrollWithMouse,
         cfg.map_locked and bit.bor(ImGuiWindowFlags_NoMove, ImGuiWindowFlags_NoInputs) or grips.map.hot and ImGuiWindowFlags_NoMove or 0);
     imgui.SetNextWindowPos({ cfg.map_x, cfg.map_y }, ImGuiCond_Once);
-    imgui.PushStyleColor(ImGuiCol_WindowBg, vc.alpha(C.bg, cfg.map_alpha));
-    imgui.PushStyleColor(ImGuiCol_Border, C.line);
+    push_back(cfg.map_bg);
     imgui.PushStyleVar(ImGuiStyleVar_WindowRounding, 6);
     imgui.PushStyleVar(ImGuiStyleVar_WindowPadding, { 10, 8 });
     if (imgui.Begin('Nyzul map###nyzul_map', { true }, flags)) then
@@ -1285,6 +1364,8 @@ local function draw_map()
                     if (imgui.SmallButton('Clear##nyzul_map_clear')) then fl.visited = {}; end
                     imgui.SameLine();
                 end
+                if (imgui.SmallButton('Menu##nyzul_map_menu')) then win.open[1] = not win.open[1]; end
+                imgui.SameLine();
             end
             imgui.TextColored(C.teal, floor > 0 and ('FLOOR %d'):format(floor) or 'NYZUL ISLE');
             if (not cfg.map_locked) then
@@ -1295,14 +1376,33 @@ local function draw_map()
                 if (new ~= nil) then cfg.map_scale = new; settings.save(); end
             end
             imgui.TextColored(C.text, fl.done and 'Clear' or OBJ_LABEL[fl.objective or ''] or 'Objective not known yet');
-            if (fl.objective == 'lamps' and not fl.done) then
+            local time, time_col = time_left();
+            if (time ~= nil) then
+                imgui.SameLine(0, 14 * sc);
+                imgui.SetCursorPosX(math.max(imgui.GetCursorPosX(), left + size - vc.xy(imgui.CalcTextSize(time))));
+                imgui.TextColored(time_col, time);
+            end
+            if (cfg.combine) then                    -- (said under the map)
+            elseif (fl.objective == 'lamps' and not fl.done) then
                 local text, sure = lamp_type();
                 imgui.TextColored(sure and C.gold or C.dim, text);
             elseif (fl.objective == 'enemy' and fl.target == nil and not fl.done and not cfg.check_auto) then
                 imgui.TextColored(C.dim, '/check the white dots to find it');
             end
             draw_plan(size);
-            if (not cfg.box) then draw_rows(sc); end   -- (the box is off: the numbers are explained here)
+            if (cfg.combine) then
+                imgui.PushTextWrapPos(left + size);
+                if (fl.gears ~= nil and not fl.done) then imgui.TextColored(C.bad, GEAR_RULE[fl.gears]); end
+                local hint, hint_col = box_hint();
+                if (hint ~= nil) then imgui.TextColored(hint_col, hint); end
+                imgui.PopTextWrapPos();
+                draw_rows(sc);
+                if (box.more > 0) then imgui.TextColored(C.mute, ('and %d more'):format(box.more)); end
+                if (floor > 0) then
+                    imgui.TextColored(C.gold, ('%d cleared   about %s tokens'):format(#run.cleared, vc.commas(estimate())));
+                end
+            elseif (not cfg.box) then draw_rows(sc); end   -- (the box is off: the numbers are explained here)
+            menu_click(grips.map, cfg.map_locked);
             if (not cfg.map_locked) then
                 grip(grips.map, cfg.map_size, function (d, dx, dy)
                     cfg.map_size = math.floor(clamp(d.from + math.max(dx, dy) / sc, 200, 1000));
@@ -1322,6 +1422,47 @@ local function draw_map()
     imgui.PopStyleColor(2);
 end
 
+-------------------------------------------------------------------------------- the test floor
+-- A made-up floor put where the real one would be, so the map and the list can be placed and sized anywhere. Nothing is
+-- saved or sent, and it goes away when you zone.
+local TEST_LAYOUT = 1;
+local TESTS = { { 'leader', 'Leader' }, { 'enemy', 'Specified' }, { 'lamps', 'Lamps' }, { 'done', 'Floor clear' } };
+function stop_test()
+    if (test == nil) then return; end
+    test, run, map_open, reach, clock.ends = nil, nil, false, {}, nil;
+    new_floor();
+    box.rows, box.total, box.marks, box.more = {}, 0, {}, 0;
+end
+local function start_test(sample)
+    local lay = LAYOUTS[TEST_LAYOUT];
+    local first, open = test == nil, map_open;
+    test = { x = lay.x + 5, y = (lay.y - 5) * flip, sample = sample };
+    new_floor();
+    run = new_run();
+    run.first, run.floor, run.cleared = 81, 85, { 81, 82, 83, 84 };
+    clock.ends, clock.rough = os.time() + 24 * 60 + 42, false;
+    fl.layout, fl.objective, fl.done = TEST_LAYOUT, sample == 'done' and 'leader' or sample, sample == 'done';
+    fl.gears = 'avoid';
+    local function put(i, role, name, spot, dx, dy)  -- at one of the layout's lamp spots, or beside it (spot 0: the rune)
+        local x = (spot == 0 and lay.x or lay.lamps[spot * 2 - 1]) + (dx or 0);
+        local y = ((spot == 0 and lay.y or lay.lamps[spot * 2]) + (dy or 0)) * flip;
+        local ex, ey = x - test.x, y - test.y;
+        seen[i] = { idx = i, role = role, name = name, x = x, y = y, dx = ex, dy = ey, dist = math.sqrt(ex * ex + ey * ey), live = true };
+    end
+    put(722, 'rune', 'Rune of Transfer', 0);
+    for k = 1, 6 do put(29 + k, 'mob', 'Test Mousse', k, 3, 2); end
+    put(230, 'nm', 'Test Loot NM', 2);
+    put(310, 'gear', 'Archaic Gear', 6, 8);
+    if (sample == 'leader') then put(336, 'leader', 'Test Leader', 5); end
+    if (sample == 'enemy') then fl.target, fl.checked = 32, { [30] = true, [31] = true }; end
+    if (sample == 'lamps') then for k = 1, 3 do put(LAMP_FIRST - 1 + k, 'lamp', 'Runic Lamp', ({ 4, 8, 7 })[k]); end end
+    local plan = plan_at(lay.x, lay.y);
+    for _, n in ipairs({ lay.rooms[1], lay.rooms[2] }) do fl.visited[plan.rooms[n]] = true; end
+    map_open = first or open;
+    find_reach();
+    box.rows, box.total, box.marks, box.more = box_rows();
+end
+
 -------------------------------------------------------------------------------- the menu
 local PAGES = {};
 local function sw(label, key)
@@ -1334,56 +1475,142 @@ local function slide(label, key, lo, hi, step, fmt)
     if (v ~= nil and v ~= cfg[key]) then cfg[key] = v; settings.save(); end
 end
 
-PAGES.box = function ()
-    vc.title('Box and finder', 'what shows on screen in Nyzul Isle');
-    vc.section('BOX');
-    sw('Show the box in Nyzul Isle', 'box');
-    sw('Locked (clicks go through, can\'t be dragged)', 'box_locked');
-    slide('Size', 'box_scale', 0.6, 2.0, 0.05, '%.2f');
-    vc.section('FINDER');
-    slide('Most lines to list', 'rows', 1, 15, 1, '%.0f');
-    sw('List the nearest archaic gear when the floor has a gear rule', 'show_gears');
-    slide('Gear turns red within (yalms)', 'gear_warn', 5, 40, 1, '%.0f');
-    sw('Show on the floor where archaic gears notice you', 'gear_sight');
-    vc.note('The cone is what a gear sees, the ring is what it hears. Orange turns red when you are within 2 yalms of being noticed. Sneak and Invisible don\'t help against gears.');
-    vc.section('SPECIFIED ENEMY');
-    sw('/check the enemies in range by itself until it is found', 'check_auto');
-    slide('Within (yalms)', 'check_range', 10, 45, 1, '%.0f');
-    vc.note('This sends a real /check to the server for each regular enemy, one a second at most, only on a "specified enemy" floor. CatsEyeXI allows addons that send nothing by default; one that sends things may need a look from the staff first (a ticket on their Discord).');
-    vc.note('The game only knows about things near you, so the list grows as you explore. Grey lines are where something was last seen.');
-end
-
 PAGES.map = function ()
-    vc.title('Map and beacon', 'the floor plan, and the light on your targets');
-    vc.section('MAP');
+    vc.title('Map window', 'the floor plan, with the list under it');
+    vc.section('WINDOW');
     sw('Pop up on each new floor', 'map');
+    sw('Put the list of targets under the map, in one window', 'combine');
+    sw('Show the time left at the top', 'map_time');
     sw('Locked (clicks go through, can\'t be dragged)', 'map_locked');
-    sw('Show the other enemies as white dots, on every floor', 'map_mobs');
-    sw('Show loot NMs and chests (also in the box)', 'loot');
-    sw('Add what my other characters on this PC see', 'share');
-    sw('Follow me, instead of showing the whole block', 'map_follow');
-    if (cfg.map_follow) then slide('Yalms shown around you', 'map_radius', 15, 300, 5, '%.0f'); end
-    sw('Only show the rooms that are part of this floor', 'map_reach');
     slide('Size', 'map_size', 200, 1000, 10, '%.0f');
     slide('Scale (text and marks too)', 'map_scale', 0.6, 2.0, 0.05, '%.2f');
-    slide('Zoom (or the mouse wheel over the map)', 'map_zoom', 0.5, 10, 0.1, '%.1f');
-    slide('Opacity', 'map_alpha', 0.2, 1.0, 0.05, '%.2f');
+    slide('Background (0 is see-through)', 'map_bg', 0, 1.0, 0.05, '%.2f');
+    slide('Rooms (lower is more see-through)', 'map_alpha', 0.2, 1.0, 0.05, '%.2f');
     if vc.button(map_open and 'Hide the map now' or 'Show the map now', nil, 160) then map_open = not map_open; end
+    vc.section('WHAT IT SHOWS');
+    sw('Only show the rooms that are part of this floor', 'map_reach');
+    sw('Show the other enemies as white dots, on every floor', 'map_mobs');
+    sw('Show loot NMs and chests (also in the list)', 'loot');
+    sw('Add what my other characters on this PC see', 'share');
+    sw('Follow me, instead of showing the whole floor', 'map_follow');
+    if (cfg.map_follow) then slide('Yalms shown around you', 'map_radius', 15, 300, 5, '%.0f'); end
+    slide('Zoom (or the mouse wheel over the map)', 'map_zoom', 0.5, 10, 0.1, '%.1f');
     vc.section('VISITED ROOMS');
     sw('Color each room I enter', 'visited');
     vc.label_row('Color', 330);
     local c = vc.seg('nz_visit_color', { { '#3F8F5F', 'Green' }, { '#7A55B0', 'Purple' }, { '#A8772E', 'Orange' }, { '#59606E', 'Gray' } }, cfg.visit_color);
     if (c ~= nil) then cfg.visit_color = c; settings.save(); end
     if vc.button('Clear the colors', nil, 160) then fl.visited = {}; end
-    vc.note('The colors start fresh on every floor. The Clear button on the map does the same as the one here.');
-    vc.section('BEACON');
-    sw('Light on the leader and the specified enemies', 'beam');
-    sw('Gold light on the lamps', 'beam_lamps');
+    vc.note('The colors start fresh on every floor. A gold star is the Rune of Transfer: it blinks once the floor is clear. A gold circle is a lamp, a violet one your target, a pink diamond a loot NM, a pink square a chest. Red squares are shut doors, blue dots are your party. The time left comes from the Instance Timer addon (/itimer); a ~ means that addon isn\'t running and it is only counted from the start.');
+end
+
+PAGES.box = function ()
+    vc.title('Targets and list', 'what this floor needs, and how it is found');
+    vc.section('LIST');
+    slide('Most lines to list', 'rows', 1, 15, 1, '%.0f');
+    vc.section('SPECIFIED ENEMY');
+    sw('/check the enemies in range by itself until it is found', 'check_auto');
+    slide('Within (yalms)', 'check_range', 10, 45, 1, '%.0f');
+    vc.note('This sends a real /check to the server for each regular enemy, one a second at most, only on a "specified enemy" floor. CatsEyeXI allows addons that send nothing by default; one that sends things may need a look from the staff first (a ticket on their Discord).');
+    vc.section('SEPARATE BOX');
+    sw('Show the list in its own box when it isn\'t under the map', 'box');
+    sw('Locked (clicks go through, can\'t be dragged)', 'box_locked');
+    slide('Size', 'box_scale', 0.6, 2.0, 0.05, '%.2f');
+    slide('Background (0 is see-through)', 'box_bg', 0, 1.0, 0.05, '%.2f');
+    vc.note('The game only knows about things near you, so the list grows as you explore. Grey lines are where something was last seen.');
+end
+
+PAGES.gears = function ()
+    vc.title('Archaic gears', 'staying out of their sight');
+    vc.section('GEARS');
+    sw('Show on the floor where archaic gears notice you', 'gear_sight');
+    sw('List the nearest archaic gear when the floor has a gear rule', 'show_gears');
+    slide('Gear turns red within (yalms)', 'gear_warn', 5, 40, 1, '%.0f');
+    vc.note('The cone is what a gear sees, the ring is what it hears. Orange turns red when you are within 2 yalms of being noticed. Sneak and Invisible don\'t help against gears.');
+end
+
+local COLORS = { { '#A45CFF', 'Violet' }, { '#FF5A3C', 'Red' }, { '#FFC83C', 'Gold' }, { '#3CDCFF', 'Cyan' }, { '#5AFF78', 'Green' }, { '#FFFFFF', 'White' } };
+local function style_rows(kind)
+    for _, st in ipairs(beams.styles) do
+        if (st.kind == kind) then
+            if (vc.row('##nz_style_' .. st.id, { no_icon = true, name = st.name, selected = cfg.beam_style == st.id })) then
+                cfg.beam_style = st.id;
+                settings.save();
+            end
+            local _, top = vc.xy(imgui.GetItemRectMin());   -- (vc.row's own middle column is too narrow for these)
+            local _, high = vc.xy(imgui.CalcTextSize('Ag'));
+            imgui.GetWindowDrawList():AddText({ (vc.row_left or 0) + vc.z(130), top + (vc.row_height() - high) / 2 }, vc.u32(C.dim), st.desc);
+        end
+    end
+end
+PAGES.beacon = function ()
+    vc.title('Beacon', 'the light on your targets');
+    vc.section('SHOW IT ON');
+    sw('The leader and the specified enemies', 'beam');
+    sw('Lamps (in gold)', 'beam_lamps');
+    sw('Me, while this page is open and nothing else is lit', 'beam_preview');
+    vc.section('BEAMS');
+    style_rows('beam');
+    vc.section('GROUND ONLY');
+    style_rows('ground');
+    vc.section('LOOK');
+    for _, k in ipairs({ { 'Color', 'beam_color' }, { 'Second color', 'beam_accent' } }) do
+        vc.label_row(k[1], 380);
+        local v = vc.seg('nz_' .. k[2], COLORS, cfg[k[2]]);
+        if (v ~= nil) then cfg[k[2]] = v; settings.save(); end
+    end
+    slide('Size', 'beam_size', 0.25, 3, 0.05, '%.2f');
     slide('Beam height', 'beam_height', 0.5, 4, 0.1, '%.1f');
-    vc.label_row('Colour', 330);
-    local v = vc.seg('nz_beam_color', { { '#A45CFF', 'Violet' }, { '#FF5A3C', 'Red' }, { '#FFC83C', 'Gold' }, { '#3CDCFF', 'Cyan' }, { '#5AFF78', 'Green' } }, cfg.beam_color);
-    if (v ~= nil) then cfg.beam_color = v; settings.save(); end
-    vc.note('Numbers match the lines in the box (or under the map, when the box is off). A gold star is the Rune of Transfer: it blinks once the floor is clear. A gold circle is a lamp, a pink diamond a loot NM, a pink square a chest. Red squares are shut doors, blue dots are your party. Lamps and enemies appear once the game has shown them to you, about 50 yalms away.');
+    slide('Brightness', 'beam_bright', 0.2, 1.5, 0.05, '%.2f');
+end
+
+PAGES.test = function ()
+    vc.title('Test', 'show the map and the list outside Nyzul');
+    if (in_zone) then
+        vc.note('You are in Nyzul Isle, so the real floor is shown. The test works anywhere else.');
+        return;
+    end
+    vc.section('MADE-UP FLOOR');
+    local on = vc.switch_row('nz_test', 'Show a test floor', test ~= nil);
+    if (on == true) then start_test('leader'); elseif (on == false) then stop_test(); end
+    if (test == nil) then
+        vc.note('Shows the map and the list with made-up targets, so you can drag, resize and set them up here. Nothing is sent or saved except where you put them and how you set them.');
+        return;
+    end
+    vc.label_row('Kind of floor', 380);
+    local pick = vc.seg('nz_test_kind', TESTS, test.sample);
+    if (pick ~= nil) then start_test(pick); end
+    vc.section('WINDOWS');
+    local m = vc.switch_row('nz_test_map', 'Map open', map_open);
+    if (m ~= nil) then map_open = m; end
+    sw('Put the list under the map, in one window', 'combine');
+    sw('Show the list in its own box when it isn\'t under the map', 'box');
+    slide('Map background (0 is see-through)', 'map_bg', 0, 1.0, 0.05, '%.2f');
+    slide('List box background', 'box_bg', 0, 1.0, 0.05, '%.2f');
+    vc.note('Drag the windows where you want them. Changes on the other pages show here at once. The test stays up when you close this menu, and ends when you zone. The Beacon page shows the light on you.');
+end
+
+PAGES.tags = function ()
+    local s = tags.status();
+    vc.title('Tag and orders', 'walk past the NPC and it is done for you');
+    if (s.other ~= nil) then
+        vc.note(s.other .. ' is loaded and does this already, so Nyzul leaves both NPCs to it. Unload it and Nyzul takes over.');
+    end
+    vc.section('GET BY ITSELF');
+    sw('Talk to the NPCs below when I pass them', 'tag_auto');
+    sw('Rytaal: Imperial Army I.D. tag', 'tag_rytaal');
+    sw('Sorrowful Sage: Nyzul Isle Assault orders', 'tag_sage');
+    slide('Within (yalms)', 'tag_range', 1, 6, 0.5, '%.1f');
+    vc.section('NOW');
+    vc.stat('Rytaal', s.rytaal, s.rytaal == 'ready' and C.teal or nil);
+    vc.stat('Sorrowful Sage', s.sage, s.sage == 'ready' and C.teal or nil);
+    vc.stat('I.D. tag', s.tag and 'yes' or 'no', s.tag and C.good or nil);
+    vc.stat('Tags left at Rytaal', s.left ~= nil and tostring(s.left) or 'not known until you talk', C.gold);
+    vc.stat('Orders', s.orders, s.orders == 'Nyzul Isle' and C.good or nil);
+    if vc.button('Try again', nil, 120) then tags.reset(); end
+    imgui.SameLine();
+    if vc.button('Close a stuck menu', nil, 160) then tags.unstick(); end
+    vc.note('Both are in Aht Urhgan Whitegate. After an assault Rytaal is talked to twice: the report, then the new tag. With orders in hand Rytaal is left alone until you have been inside the assault. If you pick other choices by hand, those are used from then on.');
 end
 
 PAGES.calls = function ()
@@ -1403,7 +1630,7 @@ PAGES.tokens = function ()
     local total = 0;
     for _, h in ipairs(cfg.history) do total = total + (tonumber(h.tokens) or 0); end
     vc.title('Tokens', ('%s over the last %d runs'):format(vc.commas(total), #cfg.history));
-    if (run ~= nil and run.floor > 0) then
+    if (run ~= nil and test == nil and run.floor > 0) then
         vc.section('THIS RUN');
         vc.stat('Floors', ('%d to %d'):format(run.first, run.floor));
         vc.stat('Cleared', ('%d (%d skipped)'):format(#run.cleared, run.skipped));
@@ -1427,18 +1654,22 @@ end
 PAGES.about = function ()
     vc.title('About', 'nyzul ' .. addon.version);
     vc.section('COMMANDS');
-    vc.stat('/nyzul', 'open or close this window');
+    vc.stat('/nyzul', 'open or close this window (or right click the map or list)');
     vc.stat('/nyzul box', 'show or hide the box');
     vc.stat('/nyzul map', 'show or hide the map');
     vc.stat('/nyzul clear', 'clear the visited room colors');
     vc.stat('/nyzul call', 'party callouts on or off');
+    vc.stat('/nyzul check', 'automatic /check on or off');
+    vc.stat('/nyzul tags', 'automatic I.D. tag and orders on or off');
+    vc.stat('/nyzul reset', 'try Rytaal and Sorrowful Sage again');
+    vc.stat('/nyzul unstick', 'close an NPC menu you are stuck in');
     vc.stat('/nyzul debug', 'debug output on or off');
     vc.section('DEBUG');
     sw('Debug (chat and debug.log)', 'debug');
-    vc.note('The time left and the !skipfloor lockout are in Instance Timer (/itimer).');
+    vc.note('The !skipfloor lockout is in Instance Timer (/itimer).');
 end
 
-local PAGE_NAME = { box = 'Box and finder', map = 'Map and beacon', calls = 'Party callouts', tokens = 'Tokens', about = 'About' };
+local PAGE_NAME = { map = 'Map window', beacon = 'Beacon', box = 'Targets and list', gears = 'Archaic gears', tags = 'Tag and orders', test = 'Test', calls = 'Party callouts', tokens = 'Tokens', about = 'About' };
 local WINDOW = {
     id       = 'nyzul',
     title    = 'Nyzul Isle',
@@ -1452,10 +1683,14 @@ local WINDOW = {
         if nav.head('about', 'About', win.page == 'about') then win.page = 'about'; end
         nav.gap();
         nav.caption('NYZUL ISLE');
-        if nav.item('Box and finder', win.page == 'box') then win.page = 'box'; end
-        if nav.item('Map and beacon', win.page == 'map') then win.page = 'map'; end
+        if nav.item('Map window', win.page == 'map') then win.page = 'map'; end
+        if nav.item('Beacon', win.page == 'beacon') then win.page = 'beacon'; end
+        if nav.item('Targets and list', win.page == 'box') then win.page = 'box'; end
+        if nav.item('Archaic gears', win.page == 'gears') then win.page = 'gears'; end
+        if nav.item('Tag and orders', win.page == 'tags') then win.page = 'tags'; end
         if nav.item('Party callouts', win.page == 'calls') then win.page = 'calls'; end
         if nav.item('Tokens', win.page == 'tokens') then win.page = 'tokens'; end
+        if nav.item('Test', win.page == 'test') then win.page = 'test'; end
     end,
 };
 
@@ -1477,6 +1712,7 @@ local function tick(now)
     local here = mm():GetParty():GetMemberZone(0) == ZONE and me_index() ~= 0;
     if (here ~= in_zone) then
         in_zone = here;
+        if (here) then stop_test(); end
         if (here) then
             if (run == nil) then load_run(); end
             map_open = cfg.map;
@@ -1490,6 +1726,7 @@ local function tick(now)
         call_objective();
     end
     send_calls(now);
+    read_clock(now);
     if (now >= scan_at) then
         scan_at = now + 0.4;
         scan();
@@ -1508,19 +1745,33 @@ local function tick(now)
     end
 end
 
-local next_tick = 0;
+local next_tick, look = 0, {};
 ashita.events.register('d3d_present', 'nyzul_present', function ()
     win.scale = tonumber(cfg.ui_scale) or 1;
     vc.window(win, WINDOW);
     draw_box();
     draw_map();
-    vc.safe(beams.draw, in_zone and lit or {}, fl.objective == 'lamps' and '#FFC83C' or cfg.beam_color, cfg.beam_height);
+    local on, gold = in_zone and lit or {}, fl.objective == 'lamps';
+    if (#on == 0 and cfg.beam_preview and win.open[1] and win.page == 'beacon' and me_index() ~= 0) then
+        on, gold = { me_index() }, false;            -- (to see the style while choosing it)
+    end
+    look.style, look.accent, look.height = cfg.beam_style, cfg.beam_accent, cfg.beam_height;
+    look.color, look.size, look.bright = gold and '#FFC83C' or cfg.beam_color, cfg.beam_size, cfg.beam_bright;
+    vc.safe(beams.draw, on, look);
     vc.safe(sight.draw, in_zone and watchers or {}, me_index());
     local now = os.clock();
     if (now < next_tick) then return; end
     next_tick = now + 0.2;
     vc.safe(tick, now);
+    vc.safe(tags.tick, now);
 end);
+
+tags.start({
+    cfg = function () return cfg; end, save = function () settings.save(); end, msg = msg, dbg = dbg,
+    other = function ()                              -- the addon this was copied from, or its older self
+        return link.addon_loaded('autotag') and 'AutoTag' or link.addon_loaded('autoassault') and 'AutoAssault' or nil;
+    end,
+});
 
 ashita.events.register('unload', 'nyzul_unload', function () beams.destroy(); sight.destroy(); end);
 
@@ -1529,11 +1780,18 @@ ashita.events.register('command', 'nyzul_command', function (e)
     if (#args == 0 or args[1]:lower() ~= '/nyzul') then return; end
     e.blocked = true;
     local sub = (args[2] or ''):lower();
-    local KEYS = { box = { 'box', 'Box' }, call = { 'call_party', 'Party callouts' }, check = { 'check_auto', 'Automatic /check' }, debug = { 'debug', 'Debug' } };
+    local KEYS = { box = { 'box', 'Box' }, call = { 'call_party', 'Party callouts' }, check = { 'check_auto', 'Automatic /check' },
+        tags = { 'tag_auto', 'Automatic I.D. tag and orders' }, debug = { 'debug', 'Debug' } };
     if (sub == 'map') then
         map_open = not map_open;
     elseif (sub == 'clear') then
         fl.visited = {};
+    elseif (sub == 'reset') then
+        tags.reset();
+        msg('Rytaal and Sorrowful Sage will be tried again.');
+    elseif (sub == 'unstick') then
+        tags.unstick();
+        msg('Closed the last NPC menu.');
     elseif (KEYS[sub] ~= nil) then
         local key, label = KEYS[sub][1], KEYS[sub][2];
         cfg[key] = not cfg[key];

@@ -12,4 +12,13 @@ function M.listen(fn)
     if (usable) then v.on('ipc', function (e) fn(e.message or ''); end); end
 end
 
+-- Is another addon loaded in this game? (0 is one that crashed, 4 one being unloaded)
+function M.addon_loaded(name)
+    if (v == nil or v.addons == nil or v.addons.loaded == nil) then return false; end
+    for _, a in ipairs(v.addons.loaded()) do
+        if ((a.name or ''):lower() == name and a.state ~= 0 and a.state ~= 4) then return true; end
+    end
+    return false;
+end
+
 return M;
