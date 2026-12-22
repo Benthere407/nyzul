@@ -4,20 +4,23 @@ nyzul - Nyzul Isle Investigation helper for CatsEyeXI (Ashita v4, running under 
   Finder:   what this floor needs (target enemies, lamps, then the Rune of Transfer): distance and direction.
   Map:      a plan of the block you are in pops up on each floor, with lamps, target enemies, doors and party.
   Beacon:   a beam of light on the enemy leader and the specified enemies (beams.lua).
+  Gears:    where each archaic gear notices you, laid on the floor round it (sight.lua).
   Sharing:  what your other characters on this PC see shows on this map too (link.lua, game windows only).
   Callouts: objective, lamp type and the specified enemy to party chat. Each can be switched off in the menu.
   /nyzul            open or close the menu
   /nyzul box        show or hide the box
   /nyzul map        show or hide the map
   /nyzul clear      clear the colors of the rooms you visited
-  /nyzul call       party callouts on or off
+  /nyzul call       party callouts on or off (starts off)
+  /nyzul check      check enemies in range by itself, to find the specified enemy, on or off (starts on)
   /nyzul debug      debug output (chat and debug.log) on or off
-It only reads the game. The one thing it sends is the party chat callouts.
+It reads the game. It sends two things, each with its own switch: the party chat callouts, and the automatic /check
+(off until you turn them on; the /check is on, but only runs on a "specified enemy" floor).
 The time left and the !skipfloor lockout are instancetimer's job (/itimer), so they are not shown here.
 ]]
 addon.name    = 'nyzul';
 addon.author  = 'Claude';
-addon.version = '0.4.0';
+addon.version = '0.7.1';
 addon.desc    = 'Nyzul Isle Investigation: objective, map, finder, tokens and party callouts.';
 addon.link    = 'https://github.com/Benthere407/nyzul';
 
@@ -27,8 +30,10 @@ local chat     = require('chat');
 local settings = require('settings');
 local vc       = require('vcmenu');
 local beams    = require('beams');
+local sight    = require('sight');
 local link     = require('link');
 local PLANS    = require('floors');
+local LAYOUTS  = require('layouts');
 local C        = vc.colors;
 
 local ZONE        = 77;    -- Nyzul Isle
@@ -48,6 +53,7 @@ local defaults = T{
     rows        = 6,
     show_gears  = true,
     gear_warn   = 20,
+    gear_sight  = true,    -- where an archaic gear notices you, on the floor round it
     map         = true,
     map_locked  = false,
     map_size    = 360,
@@ -68,7 +74,9 @@ local defaults = T{
     beam_lamps  = true,
     beam_color  = '#A45CFF',
     beam_height = 1.6,
-    call        = true,
+    check_auto  = true,    -- /check the regular enemies in range by itself on a "specified enemy" floor
+    check_range = 40,
+    call_party  = false,   -- party callouts, off until you turn them on
     call_leader = true,    -- only while this character leads the party, so two characters don't both post
     call_obj    = true,
     call_lamps  = true,
@@ -116,6 +124,8 @@ for _, r in ipairs(RANGES) do
     for i = r[1], r[2] do ROLE[i] = r[3]; end
 end
 
+local ENEMY = { mob = true, nm = true, gear = true, rampart = true, leader = true, family = true };   -- a white dot, unless it has its own mark
+
 local OBJECTIVES = {
     { 'Eliminate enemy leader',       'leader', 'Enemy leader' },
     { 'Eliminate specified enemies',  'family', 'Specified enemies' },
@@ -147,7 +157,7 @@ local PARTY_CUT = { [4] = 0.9, [5] = 0.8, [6] = 0.7 };
 local in_zone = false;
 local run     = nil;   -- { at, first, floor, cleared = { floors }, skipped, cuts, size }
 local fl      = {};    -- this floor: objective, gears, lamp, done, checked, target, touched, called
-local doors   = {};    -- index -> { x, y } for the shut doors near you
+local doors   = {};    -- index -> { x, y, shut, mine } for the doors seen on this floor (mine: by this character)
 local map_open = false;
 local gone    = {};    -- dead or left since the last message to your other characters
 local seen    = {};    -- index -> { idx, role, name, x, y, dist, live }
@@ -155,8 +165,10 @@ local scan_at = 0;
 local save_at = nil;           -- when to save the settings after a change that comes in many small steps
 local calls, call_at = {}, 0;
 
+local mob_raw = {};                                  -- index -> the first full entity packet of an enemy on this floor
 local function new_floor()
-    fl      = { checked = {}, touched = {}, called = {}, visited = {}, num = {} };
+    mob_raw = {};
+    fl      = { asked = {}, looked = {}, checked = {}, touched = {}, called = {}, visited = {}, num = {} };
     seen    = {};
     doors   = {};
     gone    = {};
@@ -180,7 +192,8 @@ local function save_run()
     if (run ~= nil) then
         cfg.run = T{ at = run.at, first = run.first, floor = run.floor, cleared = table.concat(run.cleared, ','),
                      skipped = run.skipped, cuts = run.cuts, size = run.size,
-                     objective = fl.objective or '', gears = fl.gears or '', done = fl.done == true };
+                     objective = fl.objective or '', gears = fl.gears or '', done = fl.done == true,
+                     layout = fl.layout or 0 };
     end
     settings.save();
 end
@@ -194,6 +207,7 @@ local function load_run()
     if (r.objective ~= nil and r.objective ~= '') then fl.objective = r.objective; end
     if (r.gears ~= nil and r.gears ~= '') then fl.gears = r.gears; end
     fl.done = r.done == true;
+    if (LAYOUTS[tonumber(r.layout) or 0] ~= nil) then fl.layout = tonumber(r.layout); end
 end
 
 local function estimate()
@@ -241,7 +255,7 @@ end
 
 -------------------------------------------------------------------------------- party callouts
 local function callout(key, text)
-    if (not in_zone or not cfg.call or not cfg['call_' .. key] or fl.called[text]) then return; end
+    if (not in_zone or not cfg.call_party or not cfg['call_' .. key] or fl.called[text]) then return; end
     if (cfg.call_leader and not is_leader()) then return; end
     if ((mm():GetParty():GetMemberIsActive(1) or 0) == 0) then return; end   -- nobody to tell
     fl.called[text] = true;
@@ -270,7 +284,7 @@ local function scan()
             local s = seen[i];
             if (shown and (fixed or r[3] == 'crate' or (ent:GetHPPercent(i) or 0) > 0)) then
                 local x, y = ent:GetLocalPositionX(i), ent:GetLocalPositionY(i);
-                if (s == nil and (x - px) ^ 2 + (y - py) ^ 2 < 300 * 300) then   -- (further off is left over from the last floor)
+                if (s == nil and (x - px) ^ 2 + (y - py) ^ 2 < 80 * 80) then   -- (further off is left over from the last floor)
                     s = { idx = i, role = r[3], name = ent:GetName(i) or '?' };
                     seen[i] = s;
                     dbg(('seen #%d %s (%s) status %s'):format(i, s.name, s.role, tostring(ent:GetStatus(i))));
@@ -303,26 +317,78 @@ local function scan()
     end
 end
 
+-- A floor has one rune in use. The last floor's can linger, so a rune in sight puts out any that is not.
+local function one_rune()
+    local function here(s) return s.live or (s.fresh ~= nil and os.clock() < s.fresh); end   -- (seen now, by any of your characters)
+    local lit = false;
+    for _, s in pairs(seen) do lit = lit or (s.role == 'rune' and here(s)); end
+    if (not lit) then return; end
+    for i, s in pairs(seen) do
+        if (s.role == 'rune' and not here(s)) then seen[i] = nil; end
+    end
+end
+
+-- The game is only told about doors near you: one further off still shows how it stood on an earlier floor.
+local DOOR_RANGE = 50;
+local function door_near(x, y)
+    local ent, me = mm():GetEntity(), me_index();
+    return (x - ent:GetLocalPositionX(me)) ^ 2 + (y - ent:GetLocalPositionY(me)) ^ 2 < DOOR_RANGE * DOOR_RANGE;
+end
 local function scan_doors()
     local ent = mm():GetEntity();
     for i = DOORS[1], DOORS[2] do
         local x, y = ent:GetLocalPositionX(i), ent:GetLocalPositionY(i);
-        if (ent:GetServerId(i) ~= 0 and (x ~= 0 or y ~= 0)) then
+        if (ent:GetServerId(i) ~= 0 and (x ~= 0 or y ~= 0) and door_near(x, y)) then
             local st = ent:GetStatus(i);
-            if (st == 9) then doors[i] = { x = x, y = y };
-            elseif (st == 8) then doors[i] = nil; end
+            if (st == 8 or st == 9) then doors[i] = { x = x, y = y, shut = st == 9, mine = true }; end
         end
     end
 end
 
--- The lamp type: what the game said when a lamp was touched, else a guess. The kind everyone registers at
--- is a single lamp, so two or more on a floor means they are lit together.
+-- The lamp type: what the game said when a lamp was touched, else what the lamps in view leave possible. In the public
+-- server code the kind everyone registers at only ever uses lamp 1. Lit together uses three lamps up to one for each
+-- party member (never fewer than three), and in order uses three to five, so a lamp past that count means in order.
+-- Each layout has its own few lamp spots: once lamp 1 is the only lamp and fewer than two spots are left where another
+-- could stand, there can't be three, so it is the kind everyone registers at.
+local LOOK_RANGE, LOOK_TICKS = 35, 4;                -- a spot this close for this many ticks, with no lamp, is empty
+local function lamp_on(x, y)
+    for _, s in pairs(seen) do
+        if (s.role == 'lamp' and math.abs(s.x - x) < 3 and math.abs(s.y - y) < 3) then return true; end
+    end
+    return false;
+end
+local function look_for_lamps()
+    local lay = LAYOUTS[fl.layout or 0];
+    if (fl.objective ~= 'lamps' or lay == nil) then return; end
+    local ent, me = mm():GetEntity(), me_index();
+    local px, py = ent:GetLocalPositionX(me), ent:GetLocalPositionY(me);
+    for i = 1, #lay.lamps, 2 do
+        local x, y = lay.lamps[i], lay.lamps[i + 1];
+        if ((x - px) ^ 2 + (y - py) ^ 2 < LOOK_RANGE * LOOK_RANGE and not lamp_on(x, y)) then
+            fl.looked[i] = math.min((fl.looked[i] or 0) + 1, LOOK_TICKS);
+        end
+    end
+end
+local function lamp_spots_left()                     -- spots not looked at yet, or nil when the layout can't tell
+    local lay = LAYOUTS[fl.layout or 0];
+    if (lay == nil) then return nil; end
+    local left, on = 0, 0;
+    for i = 1, #lay.lamps, 2 do
+        if (lamp_on(lay.lamps[i], lay.lamps[i + 1])) then on = on + 1;
+        elseif ((fl.looked[i] or 0) < LOOK_TICKS) then left = left + 1; end
+    end
+    return on == 1 and left or nil;                  -- (a lamp that is on none of the spots: the list is wrong here)
+end
 local function lamp_type()
     if (fl.lamp ~= nil) then return LAMP_RULE[fl.lamp], true; end
     if (fl.lamp_menu ~= nil) then return 'By its menu: ' .. LAMP_RULE[fl.lamp_menu]:lower(), true; end
-    local n = 0;
-    for _, s in pairs(seen) do if (s.role == 'lamp') then n = n + 1; end end
-    if (n >= 2) then return 'Likely: ' .. LAMP_RULE.all:lower(), false; end
+    local n = 0;                                     -- the highest lamp number seen on this floor
+    for i, s in pairs(seen) do if (s.role == 'lamp') then n = math.max(n, i - LAMP_FIRST + 1); end end
+    if (n > math.max(3, run and run.size or 6)) then return 'Likely: ' .. LAMP_RULE.order:lower(), false; end
+    if (n >= 2) then return 'Not the everyone-touches kind: all together or in order', false; end
+    local left = n == 1 and lamp_spots_left() or nil;
+    if (left ~= nil and left < 2) then return 'Likely: ' .. LAMP_RULE.code:lower(), false; end
+    if (left ~= nil) then return ('One lamp so far, %d spots left to look for more'):format(left), false; end
     return 'Touch a lamp to learn its type', false;
 end
 
@@ -350,10 +416,17 @@ local function share(now)
     for i, s in pairs(seen) do
         if (s.live) then out[#out + 1] = ('S,%d,%.1f,%.1f,%s'):format(i, s.x, s.y, s.name); end
     end
+    for i, d in pairs(doors) do
+        if (d.mine) then out[#out + 1] = ('D,%d,%.1f,%.1f,%d'):format(i, d.x, d.y, d.shut and 1 or 0); end
+    end
     for _, i in ipairs(gone) do out[#out + 1] = ('G,%d'):format(i); end
     for i in pairs(fl.checked) do out[#out + 1] = ('C,%d'):format(i); end
     if (fl.target ~= nil) then out[#out + 1] = ('T,%d'):format(fl.target); end
     if (fl.lamp ~= nil) then out[#out + 1] = 'L,' .. fl.lamp; end
+    if (fl.layout ~= nil) then
+        out[#out + 1] = ('Y,%d'):format(fl.layout);
+        for i, n in pairs(fl.looked) do if (n >= LOOK_TICKS) then out[#out + 1] = ('K,%d,%d'):format(fl.layout, i); end end
+    end
     gone = {};
     if (#out == 0) then return; end
     link.send(('%s|%d|%s'):format(mm():GetParty():GetMemberName(0), run.floor, table.concat(out, ';')));
@@ -380,6 +453,12 @@ local function on_share(text)
                 s.x, s.y, s.fresh = tonumber(x), tonumber(y), os.clock() + 3;
                 seen[i] = s;                         -- (the next scan works out its distance)
             end
+        elseif (kind == 'D') then
+            local x, y, shut = rest:match('^%d+,(%-?[%d%.]+),(%-?[%d%.]+),([01])$');
+            x, y = tonumber(x), tonumber(y);
+            if (x ~= nil and y ~= nil and i >= DOORS[1] and i <= DOORS[2] and not (doors[i] and door_near(x, y))) then
+                doors[i] = { x = x, y = y, shut = shut == '1' };
+            end
         elseif (kind == 'G') then
             if (i ~= nil and seen[i] and not seen[i].live) then seen[i] = nil; end
         elseif (kind == 'C') then
@@ -388,6 +467,11 @@ local function on_share(text)
             if (fl.objective == 'enemy' and ROLE[i] == 'mob') then fl.target = i; end
         elseif (kind == 'L') then
             if (LAMP_RULE[rest] ~= nil) then fl.lamp = rest; end
+        elseif (kind == 'K') then                    -- a lamp spot it found empty
+            local k = tonumber(rest:match('^%d+,(%d+)$'));
+            if (k ~= nil and i == fl.layout) then fl.looked[k] = LOOK_TICKS; end
+        elseif (kind == 'Y') then
+            if (fl.layout == nil and LAYOUTS[i or 0] ~= nil) then fl.layout = i; end
         end
     end
 end
@@ -548,9 +632,25 @@ end);
 
 -- Your own /check: the specified enemy is the ordinary enemy that is "Impossible to gauge" (message 249).
 -- Any other answer (170 to 178) rules that one out.
+-- Does anything set the specified enemy apart before it is checked? When it is found, enemies.log keeps what the server
+-- had sent about it (*) and about the other enemies in view, to compare. Nothing is sent to find out.
+local function learn_enemy(idx)
+    local f = io.open(addon.path:gsub('[\\/]+$', '') .. '\\enemies.log', 'a');
+    if (f == nil) then return; end
+    f:write(('%s floor %d\n'):format(os.date('%Y-%m-%d %H:%M:%S'), run and run.floor or 0));
+    local ent = mm():GetEntity();
+    for i, s in pairs(seen) do
+        if (s.role == 'mob' and s.live) then
+            f:write(('%s #%d %s flags %X %X %X packet %s\n'):format(i == idx and '*' or ' ', i, s.name, ent:GetRenderFlags0(i),
+                ent:GetRenderFlags1(i), ent:GetRenderFlags2(i), mob_raw[i] and hex(mob_raw[i], 0x48) or 'none'));
+        end
+    end
+    f:close();
+end
 local function on_check(idx, message)
     if (fl.objective ~= 'enemy' or fl.done or ROLE[idx] ~= 'mob') then return; end
     if (message == 249) then
+        if (fl.target ~= idx) then vc.safe(learn_enemy, idx); end
         fl.target = idx;
         local s, ent = seen[idx], mm():GetEntity();
         dbg(('specified enemy #%d, render flags %X %X %X'):format(idx, ent:GetRenderFlags0(idx), ent:GetRenderFlags1(idx), ent:GetRenderFlags2(idx)));
@@ -558,6 +658,31 @@ local function on_check(idx, message)
     elseif (message >= 170 and message <= 178) then
         fl.checked[idx] = true;
     end
+end
+
+-- The automatic /check: the nearest regular enemy in range that nobody has checked yet, one at a time, until the
+-- specified enemy is found. The server logs a check from more than 50 yalms away, so the range stops at 45.
+local CHECK_EVERY, CHECK_AGAIN, CHECK_TRIES = 1.0, 6, 2;
+local check_at = 0;
+local function auto_check(now)
+    if (not cfg.check_auto or fl.objective ~= 'enemy' or fl.done or fl.target ~= nil or now < check_at) then return; end
+    local best = nil;
+    for i, s in pairs(seen) do
+        local a = fl.asked[i];
+        if (s.role == 'mob' and s.live and not fl.checked[i] and s.dist <= math.min(cfg.check_range, 45)
+            and (a == nil or (a.n < CHECK_TRIES and now >= a.at + CHECK_AGAIN)) and (best == nil or s.dist < best.dist)) then
+            best = s;
+        end
+    end
+    if (best == nil) then return; end
+    local i, id = best.idx, mm():GetEntity():GetServerId(best.idx) or 0;
+    fl.asked[i] = { at = now, n = (fl.asked[i] and fl.asked[i].n or 0) + 1 };
+    check_at = now + CHECK_EVERY;
+    if (id == 0) then return; end
+    local function b(v, k) return math.floor(v / 256 ^ k) % 256; end
+    AshitaCore:GetPacketManager():AddOutgoingPacket(0x0DD,
+        { 0xDD, 0x08, 0, 0, b(id, 0), b(id, 1), b(id, 2), b(id, 3), b(i, 0), b(i, 1), 0, 0, 0, 0, 0, 0 });
+    dbg(('auto check #%d %s at %d yalms'):format(i, best.name, best.dist));
 end
 
 local function u16(d, o) return d:byte(o + 1) + d:byte(o + 2) * 256; end
@@ -571,6 +696,9 @@ ashita.events.register('packet_in', 'nyzul_in', function (e)
         vc.safe(on_check, u16(e.data, 0x16), u16(e.data, 0x18));
     elseif (e.id == 0x00E and #e.data >= 0x0A and ROLE[u16(e.data, 0x08)] == 'lamp') then
         lamp_raw[u16(e.data, 0x08)] = hex(e.data, 0x48);
+    elseif (e.id == 0x00E and #e.data >= 0x30 and ROLE[u16(e.data, 0x08)] == 'mob') then
+        local i = u16(e.data, 0x08);
+        if (mob_raw[i] == nil and bit.band(e.data:byte(0x0B), 0x07) == 0x07) then mob_raw[i] = e.data; end   -- (position, state and health all in it)
     elseif (e.id == 0x032 and in_zone and #e.data >= 0x0E and ROLE[u16(e.data, 0x08)] == 'lamp') then
         vc.safe(on_lamp_menu, ('32:%d'):format(u16(e.data, 0x0C)));
     elseif (e.id == 0x034 and in_zone and #e.data >= 0x2E and ROLE[u16(e.data, 0x28)] == 'lamp') then
@@ -600,7 +728,7 @@ local function draw_arrow(dl, x, y, r, a, col)       -- a: 0 is straight ahead o
         { x - sx * r * 0.7 + sy * r * 0.65, y - sy * r * 0.7 - sx * r * 0.65 }, vc.u32(col));
 end
 
-local LOOT, MAP_GOLD, BLACK = { 1.00, 0.45, 0.75, 1 }, { 1.00, 0.80, 0.20, 1 }, { 0, 0, 0, 0.8 };
+local LOOT, MAP_GOLD, BLACK, FAINT = { 1.00, 0.45, 0.75, 1 }, { 1.00, 0.80, 0.20, 1 }, { 0, 0, 0, 0.8 }, { 0.45, 0.47, 0.52, 1 };
 local function hex_color(h)
     local r, g, b = tostring(h):match('^#(%x%x)(%x%x)(%x%x)$');
     if (r == nil) then return C.acc; end
@@ -675,7 +803,10 @@ local function box_rows()                            -- { name, distance text, d
         end
         rows[#rows + 1] = { name, ('%dy %s'):format(s.dist, compass(s.dx, s.dy)), s.dx, s.dy, col, mark = m };
     end
-    local list = wanted();
+    local all, list = wanted(), {};                  -- (regular enemies are dots on the map only)
+    for _, s in ipairs(all) do
+        if (mark_color(s) ~= nil) then list[#list + 1] = s; end
+    end
     for k = 1, math.min(#list, cfg.rows) do
         local s = list[k];
         local col = in_sight(s) and C.text or C.mute;     -- grey: where it was last seen
@@ -690,7 +821,7 @@ local function box_rows()                            -- { name, distance text, d
         local g = nearest_gear();
         if (g ~= nil) then add(g, g.name, g.dist <= cfg.gear_warn and C.bad or C.gold); end
     end
-    return rows, #list, marks;
+    return rows, #all, marks, math.max(0, #list - cfg.rows);
 end
 
 -------------------------------------------------------------------------------- the scaling box and the resize triangle
@@ -747,7 +878,7 @@ local function grip(g, value, on_drag, on_done)
 end
 
 local win = vc.new_state('box');
-local box = { at = 0, rows = {}, total = 0, marks = {} };
+local box = { at = 0, rows = {}, total = 0, marks = {}, more = 0 };
 
 local function box_hint()
     if (fl.done) then return box.total > 0 and 'Floor clear. To the rune:' or 'Floor clear. Rune of Transfer not seen yet.', C.good; end
@@ -755,7 +886,8 @@ local function box_hint()
     if (fl.objective == 'enemy' and fl.target == nil) then
         local n = 0;
         for _ in pairs(fl.checked) do n = n + 1; end
-        return ('/check these: it is "Impossible to gauge" (%d ruled out)'):format(n), C.dim;
+        if (cfg.check_auto) then return ('Checking the enemies in range for you (%d ruled out)'):format(n), C.dim; end
+        return ('/check the white dots: "Impossible to gauge" is it (%d ruled out)'):format(n), C.dim;
     end
     if (fl.objective == 'lamps') then
         return lamp_type(), C.gold;
@@ -807,25 +939,31 @@ local function draw_box()
         vc.safe(function ()
             imgui.SetWindowFontScale(sc);
             local floor = run ~= nil and run.floor or 0;
-            imgui.TextColored(C.teal, floor > 0 and ('NYZUL  FLOOR %d'):format(floor) or 'NYZUL');
-            if (not cfg.box_locked) then
-                imgui.SameLine(0, 14 * sc);
+            local head = preview or not map_open;    -- (the map shows the floor and the objective itself)
+            local function scale_row(beside)
+                if (cfg.box_locked) then return; end
+                if (beside) then imgui.SameLine(0, 14 * sc); end
                 local new = scaler('box', sc);
                 if (new ~= nil) then cfg.box_scale = new; settings.save(); end
+            end
+            if (head) then
+                imgui.TextColored(C.teal, floor > 0 and ('NYZUL  FLOOR %d'):format(floor) or 'NYZUL');
+                scale_row(true);
             end
             if (preview) then
                 imgui.TextColored(C.dim, 'Shown here so you can place it. Drag it where you want it.');
             else
-                imgui.TextColored(C.text, fl.objective and OBJ_LABEL[fl.objective] or 'Objective not known yet');
+                if (head) then imgui.TextColored(C.text, fl.objective and OBJ_LABEL[fl.objective] or 'Objective not known yet'); end
                 if (fl.gears ~= nil and not fl.done) then imgui.TextColored(C.bad, GEAR_RULE[fl.gears]); end
                 local hint, hint_col = box_hint();
                 if (hint ~= nil) then imgui.TextColored(hint_col, hint); end
 
                 draw_rows(sc);
-                if (box.total > cfg.rows) then imgui.TextColored(C.mute, ('and %d more'):format(box.total - cfg.rows)); end
+                if (box.more > 0) then imgui.TextColored(C.mute, ('and %d more'):format(box.more)); end
                 if (run ~= nil and run.floor > 0) then
                     imgui.TextColored(C.gold, ('%d cleared   about %s tokens'):format(#run.cleared, vc.commas(estimate())));
                 end
+                if (not head) then scale_row(floor > 0); end
             end
             if (not cfg.box_locked) then             -- (the box fits its text, so dragging the triangle sizes the text)
                 grip(grips.box, sc, function (d, dx, dy)
@@ -867,7 +1005,35 @@ local function room_at(x, y)                          -- the room or corridor of
     end
     return nil;
 end
--- The rooms that can be reached: from where you, your party and everything seen stand, through every doorway without a
+local function has(list, v)
+    for _, k in ipairs(list) do if (k == v) then return true; end end
+    return false;
+end
+-- Which layout this floor is: the one whose rune is in sight. (Just after a transfer the last floor's rune can still
+-- show, so you must be standing in a room of it, and the nearest one counts.)
+local function find_layout(plan, n, x, y)
+    local best, near = nil, 1e9;
+    for _, s in pairs(seen) do
+        if (s.role == 'rune' and in_sight(s)) then
+            for i, lay in ipairs(LAYOUTS) do
+                local d = (s.x - x) ^ 2 + (s.y * flip - y) ^ 2;
+                if (d < near and math.abs(s.x - lay.x) < 6 and math.abs(s.y - lay.y) < 6 and plan_at(lay.x, lay.y * flip) == plan
+                    and (n == nil or has(lay.rooms, n))) then
+                    best, near = i, d;
+                end
+            end
+        end
+    end
+    if (best ~= nil and best ~= fl.layout) then
+        fl.layout = best;
+        dbg(('layout %d'):format(best));
+        save_run();
+    end
+    local lay = LAYOUTS[fl.layout or 0];
+    if (lay == nil or n == nil or plan_at(lay.x, lay.y * flip) ~= plan or not has(lay.rooms, n)) then return nil; end
+    return lay;                                      -- (standing outside it: the list is wrong here, so go by the doors)
+end
+-- The rooms that can be reached: those of the layout when it is known, else from where you, your party and everything seen stand, through every doorway without a
 -- shut door in it. The doors change as the game shows them, so this is worked out again on each tick.
 local reach = {};                                    -- { plan, rooms = { [n] = true }, shut = { doors to draw }, bounds }
 local function find_reach()
@@ -888,7 +1054,10 @@ local function find_reach()
         reach = {};
         return;
     end
-    for _, s in pairs(seen) do start(s.x, s.y * flip); end
+    local lay = find_layout(plan, todo[1], x, y);
+    for _, s in pairs(seen) do
+        if (in_sight(s)) then start(s.x, s.y * flip); end
+    end
     for room in pairs(fl.visited) do
         local n = number[room];
         if (n ~= nil and not rooms[n]) then rooms[n] = true; todo[#todo + 1] = n; end
@@ -902,7 +1071,7 @@ local function find_reach()
     for i = 1, #L, 4 do
         local a, b, door = L[i], L[i + 1], nil;
         for _, d in pairs(doors) do
-            if (math.abs(d.x - L[i + 2]) < 8 and math.abs(d.y * flip - L[i + 3]) < 8) then door = d; end
+            if (d.shut and math.abs(d.x - L[i + 2]) < 8 and math.abs(d.y * flip - L[i + 3]) < 8) then door = d; end
         end
         if (door ~= nil) then shut[#shut + 1] = { a, b, door };
         else
@@ -910,6 +1079,10 @@ local function find_reach()
             table.insert(next_to[a], b);
             table.insert(next_to[b], a);
         end
+    end
+    if (lay ~= nil) then
+        rooms, todo = {}, {};
+        for _, n in ipairs(lay.rooms) do rooms[n] = true; end
     end
     while (#todo > 0) do
         for _, n in ipairs(next_to[table.remove(todo)] or {}) do
@@ -1001,7 +1174,7 @@ local function draw_plan(size)
     local d = math.max(2.5, 2.5 * k);
     for _, s in pairs(only and reach.shut or doors) do
         local x, y = at(s.x, s.y);
-        dl:AddRectFilled({ x - d, y - d }, { x + d, y + d }, vc.u32(SHUT));
+        if (s.shut) then dl:AddRectFilled({ x - d, y - d }, { x + d, y + d }, vc.u32(SHUT)); end
     end
 
     local function dot(s, radius, col)
@@ -1009,7 +1182,6 @@ local function draw_plan(size)
         dl:AddCircleFilled({ x, y }, radius + 1.5, vc.u32(BLACK));
         dl:AddCircleFilled({ x, y }, radius, vc.u32((s.role ~= nil and not in_sight(s)) and vc.alpha(col, 0.55) or col));
     end
-    local want = WANTED[fl.objective or ''] or {};
     local badges = {};
     for i, s in pairs(seen) do
         local m, c = box.marks[i], mark_color(s);
@@ -1022,8 +1194,10 @@ local function draw_plan(size)
             draw_star(dl, x, y, 10, BLACK);
             draw_star(dl, x, y, 8, in_sight(s) and MAP_GOLD or vc.alpha(MAP_GOLD, 0.55));
         elseif (s.role == 'gear' and fl.gears ~= nil and not fl.done) then dot(s, 3, C.bad);
-        elseif (cfg.map_mobs and not fl.done and want[s.role] and (fl.objective == 'all' or fl.objective == 'enemy')
-            and fl.target == nil and not fl.checked[i]) then dot(s, 2.5, C.text); end
+        elseif (cfg.map_mobs and ENEMY[s.role]) then -- (fainter: looking for the specified enemy, and this isn't it)
+            local out = fl.objective == 'enemy' and not fl.done and (s.role ~= 'mob' or fl.target ~= nil or fl.checked[i]);
+            dot(s, 2.5, out and FAINT or C.text);
+        end
     end
     -- Marks on top of each other are pushed apart, with a short line back to the true spot.
     table.sort(badges, function (a, b) return a.m[1] < b.m[1]; end);
@@ -1124,7 +1298,7 @@ local function draw_map()
             if (fl.objective == 'lamps' and not fl.done) then
                 local text, sure = lamp_type();
                 imgui.TextColored(sure and C.gold or C.dim, text);
-            elseif (fl.objective == 'enemy' and fl.target == nil and not fl.done) then
+            elseif (fl.objective == 'enemy' and fl.target == nil and not fl.done and not cfg.check_auto) then
                 imgui.TextColored(C.dim, '/check the white dots to find it');
             end
             draw_plan(size);
@@ -1170,6 +1344,12 @@ PAGES.box = function ()
     slide('Most lines to list', 'rows', 1, 15, 1, '%.0f');
     sw('List the nearest archaic gear when the floor has a gear rule', 'show_gears');
     slide('Gear turns red within (yalms)', 'gear_warn', 5, 40, 1, '%.0f');
+    sw('Show on the floor where archaic gears notice you', 'gear_sight');
+    vc.note('The cone is what a gear sees, the ring is what it hears. Orange turns red when you are within 2 yalms of being noticed. Sneak and Invisible don\'t help against gears.');
+    vc.section('SPECIFIED ENEMY');
+    sw('/check the enemies in range by itself until it is found', 'check_auto');
+    slide('Within (yalms)', 'check_range', 10, 45, 1, '%.0f');
+    vc.note('This sends a real /check to the server for each regular enemy, one a second at most, only on a "specified enemy" floor. CatsEyeXI allows addons that send nothing by default; one that sends things may need a look from the staff first (a ticket on their Discord).');
     vc.note('The game only knows about things near you, so the list grows as you explore. Grey lines are where something was last seen.');
 end
 
@@ -1178,12 +1358,12 @@ PAGES.map = function ()
     vc.section('MAP');
     sw('Pop up on each new floor', 'map');
     sw('Locked (clicks go through, can\'t be dragged)', 'map_locked');
-    sw('Show every enemy still to kill or check', 'map_mobs');
+    sw('Show the other enemies as white dots, on every floor', 'map_mobs');
     sw('Show loot NMs and chests (also in the box)', 'loot');
     sw('Add what my other characters on this PC see', 'share');
     sw('Follow me, instead of showing the whole block', 'map_follow');
     if (cfg.map_follow) then slide('Yalms shown around you', 'map_radius', 15, 300, 5, '%.0f'); end
-    sw('Hide rooms I can\'t reach (behind shut doors)', 'map_reach');
+    sw('Only show the rooms that are part of this floor', 'map_reach');
     slide('Size', 'map_size', 200, 1000, 10, '%.0f');
     slide('Scale (text and marks too)', 'map_scale', 0.6, 2.0, 0.05, '%.2f');
     slide('Zoom (or the mouse wheel over the map)', 'map_zoom', 0.5, 10, 0.1, '%.1f');
@@ -1209,7 +1389,7 @@ end
 PAGES.calls = function ()
     vc.title('Party callouts', 'what it says in party chat');
     vc.section('CALLOUTS');
-    sw('Post to party chat', 'call');
+    sw('Post to party chat', 'call_party');
     sw('Only while this character leads the party', 'call_leader');
     vc.section('WHAT TO POST');
     sw('Floor, objective and gear rule', 'call_obj');
@@ -1281,6 +1461,18 @@ local WINDOW = {
 
 -------------------------------------------------------------------------------- events
 local lit = {};
+local watchers = {};                                 -- the gears to draw a cone for, nearest first
+local function find_watchers()
+    local out = {};
+    if (cfg.gear_sight and not fl.done) then
+        for _, s in pairs(seen) do
+            if (s.role == 'gear' and s.live and s.dist ~= nil and s.dist < 50) then out[#out + 1] = s; end
+        end
+        table.sort(out, by_distance);
+        for i, s in ipairs(out) do out[i] = s.idx; end
+    end
+    return out;
+end
 local function tick(now)
     local here = mm():GetParty():GetMemberZone(0) == ZONE and me_index() ~= 0;
     if (here ~= in_zone) then
@@ -1292,7 +1484,7 @@ local function tick(now)
             run = nil;                               -- out of Nyzul (the saved run stays until the next one or it is too old)
         end
     end
-    if (not in_zone) then lit = {}; return; end
+    if (not in_zone) then lit, watchers = {}, {}; return; end
     if (fl.call_at ~= nil and now >= fl.call_at) then
         fl.call_at = nil;
         call_objective();
@@ -1301,14 +1493,18 @@ local function tick(now)
     if (now >= scan_at) then
         scan_at = now + 0.4;
         scan();
-        share(now);
+        vc.safe(auto_check, now);
+        one_rune();
         scan_doors();
+        share(now);
         check_flip();
         visit();
         find_reach();
+        look_for_lamps();
         if (save_at ~= nil and now > save_at) then save_at = nil; settings.save(); end
         lit = lit_enemies();
-        box.rows, box.total, box.marks = box_rows();
+        watchers = find_watchers();
+        box.rows, box.total, box.marks, box.more = box_rows();
     end
 end
 
@@ -1319,20 +1515,21 @@ ashita.events.register('d3d_present', 'nyzul_present', function ()
     draw_box();
     draw_map();
     vc.safe(beams.draw, in_zone and lit or {}, fl.objective == 'lamps' and '#FFC83C' or cfg.beam_color, cfg.beam_height);
+    vc.safe(sight.draw, in_zone and watchers or {}, me_index());
     local now = os.clock();
     if (now < next_tick) then return; end
     next_tick = now + 0.2;
     vc.safe(tick, now);
 end);
 
-ashita.events.register('unload', 'nyzul_unload', function () beams.destroy(); end);
+ashita.events.register('unload', 'nyzul_unload', function () beams.destroy(); sight.destroy(); end);
 
 ashita.events.register('command', 'nyzul_command', function (e)
     local args = e.command:args();
     if (#args == 0 or args[1]:lower() ~= '/nyzul') then return; end
     e.blocked = true;
     local sub = (args[2] or ''):lower();
-    local KEYS = { box = { 'box', 'Box' }, call = { 'call', 'Party callouts' }, debug = { 'debug', 'Debug' } };
+    local KEYS = { box = { 'box', 'Box' }, call = { 'call_party', 'Party callouts' }, check = { 'check_auto', 'Automatic /check' }, debug = { 'debug', 'Debug' } };
     if (sub == 'map') then
         map_open = not map_open;
     elseif (sub == 'clear') then
